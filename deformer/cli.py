@@ -19,6 +19,15 @@ import torch
 from .inference import Separator, load_model, read_audio, write_audio
 
 
+def default_device() -> str:
+    """CUDA if present, else the Apple GPU if present, else the CPU."""
+    if torch.cuda.is_available():
+        return "cuda"
+    if torch.backends.mps.is_available():
+        return "mps"
+    return "cpu"
+
+
 def parse_args(argv=None) -> argparse.Namespace:
     """Command-line options."""
     p = argparse.ArgumentParser(description="Separate music into 12 instrument stems with DeFormer.")
@@ -28,7 +37,9 @@ def parse_args(argv=None) -> argparse.Namespace:
     p.add_argument("--stems", default=None, help="comma-separated subset of slots to write")
     p.add_argument("--overlap", type=float, default=0.5, help="window overlap fraction in [0, 1)")
     p.add_argument("--batch-size", type=int, default=1, help="windows per forward pass (memory grows ~linearly)")
-    p.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
+    p.add_argument("--device", default=default_device())
+    p.add_argument("--mps-bf16", action="store_true",
+                   help="run the network body in bf16 on Apple GPUs (faster, slightly different outputs)")
     p.add_argument("--format", default="wav", choices=["wav", "flac"], help="output container")
     return p.parse_args(argv)
 
@@ -36,7 +47,9 @@ def parse_args(argv=None) -> argparse.Namespace:
 def main(argv=None) -> None:
     """Load the model once and separate every input file."""
     args = parse_args(argv)
-    separator = Separator(load_model(args.ckpt, args.device), args.overlap, args.batch_size)
+    model = load_model(args.ckpt, args.device)
+    model.mps_bf16 = args.mps_bf16
+    separator = Separator(model, args.overlap, args.batch_size)
     stems = args.stems.split(",") if args.stems else None
     subtype = "FLOAT" if args.format == "wav" else "PCM_24"
     for path in args.inputs:

@@ -133,10 +133,26 @@ class ResidualAttention(nn.Module):
         self.norm = nn.LayerNorm(dim)
         self.attn = JointAttention(dim, num_heads, zero_init=zero_init)
         self.register_buffer("ids", stream_position_ids(n_streams, n_tokens), persistent=False)
+        # Inference-only memory cap (see `DeFormer.set_low_memory`): the most bytes one block of
+        # sequences may spend on its [H, L, L] attention scores. None runs the whole batch at once.
+        self.score_bytes: tp.Optional[int] = None
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         """x [B, n_streams * n_tokens, C] -> same shape."""
-        return x + self.attn(self.norm(x), self.ids)
+        if self.score_bytes is None or torch.is_grad_enabled():
+            return x + self.attn(self.norm(x), self.ids)
+        # Sequences are independent, so running them in blocks gives the same result while the
+        # norm, the QKV projection and the score table only ever exist for one block.
+        B, L, _ = x.shape
+        per_sequence = self.attn.num_heads * L * L * 4  # fp32 scores; the math kernels may upcast
+        step = max(1, self.score_bytes // per_sequence)
+        if step >= B:
+            return x + self.attn(self.norm(x), self.ids)
+        out = torch.empty_like(x)
+        for i in range(0, B, step):
+            part = x[i:i + step]
+            out[i:i + step] = part + self.attn(self.norm(part), self.ids)
+        return out
 
 
 class ResidualMLP(nn.Module):
@@ -149,7 +165,20 @@ class ResidualMLP(nn.Module):
         if zero_init:
             nn.init.zeros_(self.mlp.out_proj.weight)
             nn.init.zeros_(self.mlp.out_proj.bias)
+        # Inference-only memory cap (see `DeFormer.set_low_memory`): positions per block, so the
+        # [rows, mlp_ratio * C] hidden activation stays small. None runs every position at once.
+        self.chunk_rows: tp.Optional[int] = None
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         """x [..., C] -> same shape."""
-        return x + self.mlp(self.norm(x))
+        if self.chunk_rows is None or torch.is_grad_enabled():
+            return x + self.mlp(self.norm(x))
+        # The MLP is position-wise: blocks of positions give the same result.
+        flat = x.reshape(-1, x.shape[-1])
+        if flat.shape[0] <= self.chunk_rows:
+            return x + self.mlp(self.norm(x))
+        out = torch.empty_like(flat)
+        for i in range(0, flat.shape[0], self.chunk_rows):
+            part = flat[i:i + self.chunk_rows]
+            out[i:i + self.chunk_rows] = part + self.mlp(self.norm(part))
+        return out.view_as(x)

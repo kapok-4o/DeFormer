@@ -27,6 +27,7 @@ import torch.nn.functional as F
 from torch import nn
 
 from .blocks import DeMixBottleneck, JointFusionLayer, PerSlotReadout
+from .layers import ResidualAttention, ResidualMLP
 from .sparse import BandSpec, BandSplitDown, BandSplitUp, band_sizes, downsampled_size
 
 SLOT_NAMES = ("drums", "bass", "vocals", "piano", "ac_guitar", "e_guitar",
@@ -111,6 +112,9 @@ class DeFormer(nn.Module):
         self.upsamplers = nn.ModuleList([BandSplitUp(dims[i], dims[i - 1], bands)
                                          for i in reversed(range(2, len(dims)))])
         self.upsamplers.append(PerSlotReadout(dims[1], dims[0], bands, self.n_slots))
+        # Run the body in bf16 on Apple GPUs too (CUDA always does). Off by default: it changes
+        # the outputs slightly, while CUDA's bf16 is what the released numbers were measured with.
+        self.mps_bf16 = False
 
     # ------------------------------------------------------------------ STFT boundary (fp32)
     def _window(self, ref: torch.Tensor) -> torch.Tensor:
@@ -133,10 +137,31 @@ class DeFormer(nn.Module):
                           window=self._window(spec), normalized=True)
         return wav.view(n_rows, -1, self.cfg.audio_channels, wav.shape[-1])
 
+    # ------------------------------------------------------------------ inference memory
+    def set_low_memory(self, score_bytes: tp.Optional[int] = 512 * 2**20,
+                       mlp_rows: tp.Optional[int] = 16384) -> None:
+        """Run attention and MLP layers in blocks at inference, to bound peak memory.
+
+        Without this, one 4 s window of DeFormer-M asks for a ~39 GB attention score table, which
+        backends without a fused attention kernel (Apple MPS, CPU) must materialise. Blocks are
+        independent sequences / positions, so the outputs are the same up to float rounding.
+        Training (grad enabled) always runs unblocked.
+
+        Args:
+            score_bytes: most bytes one block may spend on attention scores; None turns it off.
+            mlp_rows: positions per MLP block; None turns it off.
+        """
+        for module in self.modules():
+            if isinstance(module, ResidualAttention):
+                module.score_bytes = score_bytes
+            elif isinstance(module, ResidualMLP):
+                module.chunk_rows = mlp_rows
+
     # ------------------------------------------------------------------ body (bf16 on GPU)
     def _body_autocast(self, x: torch.Tensor):
-        """bf16 autocast for everything between the STFT and the iSTFT (GPU only)."""
-        return torch.autocast(x.device.type, dtype=torch.bfloat16, enabled=x.is_cuda)
+        """bf16 autocast for everything between the STFT and the iSTFT (CUDA, or MPS when `mps_bf16`)."""
+        enabled = x.is_cuda or (x.device.type == "mps" and self.mps_bf16)
+        return torch.autocast(x.device.type, dtype=torch.bfloat16, enabled=enabled)
 
     def _encode(self, spec: torch.Tensor) -> tp.Tuple[torch.Tensor, list]:
         """spec [B, 2C, F, T] -> (latent [B, dims[-1], Fr, T], per-level (skip, band sizes after, before))."""

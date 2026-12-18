@@ -127,6 +127,27 @@ for name, stem in separator.separate(wav, sr).items():
     write_audio(f"separated/{name}.wav", stem, sr)
 ```
 
+### Apple silicon (MPS) and CPU
+
+`deformer-separate` picks the Apple GPU when there is no CUDA device. Without a fused attention kernel,
+one 4 s window of DeFormer-M would ask for a ~39 GB attention score table, so on MPS and CPU the
+`Separator` runs the attention and MLP layers in blocks (`model.set_low_memory()`; pass
+`low_memory=False` to turn it off). The blocks are independent sequences and positions, so the outputs
+are the same up to float rounding.
+
+`--mps-bf16` (or `model.mps_bf16 = True`) also runs the network body in bf16 on the Apple GPU, as CUDA
+always does. It is faster, and changes the outputs slightly, so it is off by default.
+
+Measured on an M4 Max with 64 GB, PyTorch 2.7.0, one 3:34 song at `--overlap 0.25` (71 windows):
+
+| Model | Precision | Time per window | GPU memory | Whole song |
+|-------|-----------|-----------------|------------|------------|
+| DeFormer-S | fp32 | ~15 s | ~15 GB | |
+| DeFormer-S | bf16 | ~10 s | ~15 GB | 12 min |
+| DeFormer-M | bf16 | ~27-36 s | ~15 GB | 43 min |
+
+On that song the bf16 stems differ from the fp32 ones by less than -60 dBFS (RMS).
+
 ## Training
 
 ```bash
